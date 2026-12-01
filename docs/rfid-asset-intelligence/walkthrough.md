@@ -4,18 +4,32 @@
 
 ```mermaid
 flowchart LR
-  R[rfid_reads<br/>handhelds and portals] --> F
-  S[sap_expected<br/>what SAP expects] --> F
-  E[sensor_readings<br/>facility sensors] --> M
-  F[Flink SQL<br/>temporal join + 10s windows] --> AS[asset_state]
-  M[Flink SQL<br/>ML_DETECT_ANOMALIES] --> ZC[zone_conditions]
-  AS --> AN[asset_anomalies]
+  subgraph EVENTS["1 · What happens on the floor"]
+    R["RFID reads<br/>handhelds and portals"]
+    S["SAP<br/>where each asset should be"]
+    E["Facility sensors<br/>temperature, humidity"]
+  end
+  subgraph FLINK["2 · Flink makes sense of it"]
+    AS["asset_state<br/>one clean row per asset"]
+    ZC["zone_conditions<br/>normal range per sensor"]
+  end
+  subgraph DECIDE["3 · The agent decides"]
+    AN["asset_anomalies<br/>only what looks wrong"]
+    AG(["Streaming Agent"])
+    AC["asset_actions<br/>recount, alert, maintenance"]
+  end
+  subgraph SERVE["4 · Anyone can ask"]
+    Q["Lightning Tables<br/>live asset register"]
+  end
+  R --> AS
+  S --> AS
+  E --> ZC
+  AS --> AN
   ZC --> AN
-  AN --> AG[Streaming Agent<br/>asset_agent]
-  AG --> AC[asset_actions]
-  AS -. Lightning Table .-> Q[Apps and agents<br/>Lightning Queries, RTCE over MCP]
-  ZC -. Lightning Table .-> Q
-  AC -. Lightning Table .-> Q
+  AN --> AG --> AC
+  AS -.-> Q
+  ZC -.-> Q
+  AC -.-> Q
 ```
 
 In this ~20-minute lab, a simulated warehouse streams RFID tag reads, SAP expectations and facility sensor readings. Flink collapses the duplicate reads, joins them with SAP and uses `ML_DETECT_ANOMALIES` on the sensors. A streaming agent running on Confluent-hosted Claude then decides what to do about each anomaly: `RECOUNT`, `HOLD SAP POSTING`, `ALERT SUPERVISOR` or `MAINTENANCE REQUEST`. Lightning Tables turn the result into a live asset register that any app or agent can query.
@@ -31,6 +45,29 @@ It answers three questions about every tagged asset:
 The agent only runs when the answer to one of them is no.
 
 All data in this lab is synthetic. There is no customer data in this repository.
+
+## Why I built this
+
+I work on RFID platforms for warehouses and retail stores, and I keep running into the same wall.
+
+An ERP was designed to count quantities. If you have 40 units of one item, that is one record with the number 40 in it, and when somebody counts the shelf they update that one record. RFID doesn't work like that. Every unit carries its own tag, so the same shelf is 40 records, each with its own identity, location and history.
+
+Then there is the speed. A handheld reader doesn't scan once: it reads the same tag again and again, many times a second, for as long as the tag is in range. So the device has to buffer its reads and push them to the server in chunks. Now picture not one handheld but thousands of handhelds and fixed portals doing this at the same time, usually at the same hour, because that is when stores and warehouses run their counts. You cannot put a server replica behind every device, and if a database write is slow the person holding the scanner feels it immediately.
+
+That is the point where a database-first design stops working and a stream becomes the natural fit. When I did the F1 Agentic Pit Decisions lab in the workshop, it struck me that the race car and the warehouse are the same problem: a flood of device readings, a slower system that says what should be true, and a decision that is only worth anything if it is made now. So I rebuilt the lab's pattern around pallets instead of tires.
+
+## Follow one pallet through the system
+
+The easiest way to understand the whole thing is to follow a single pallet, `PAL-0003`, a pallet of control valves that SAP believes is in STORAGE-A.
+
+1. **Somebody puts it in the wrong place.** A forklift driver drops it in STORAGE-B. Nothing in SAP changes, because nobody posted anything.
+2. **A handheld sees it.** Over the next 10 seconds a reader in STORAGE-B reports the tag about 30 times. Those 30 raw reads land on the `rfid_reads` topic.
+3. **Flink cleans it up.** The 30 reads become one row in `asset_state`: `PAL-0003`, seen in STORAGE-B, 30 reads. Flink also looks up what SAP expected at that exact moment, which is STORAGE-A.
+4. **The mismatch becomes an anomaly.** Current zone and expected zone disagree, so the row is marked `STOCK` and copied into `asset_anomalies` with a short description in plain English.
+5. **The agent decides.** `asset_agent` reads the description. Thirty reads in one zone is not a stray read through a wall, so it recommends `RECOUNT` and explains why.
+6. **Anyone can ask about it.** A supervisor's app, or a coding agent, can ask the Lightning Table "where is PAL-0003 right now?" and get STORAGE-B back straight away.
+
+The nine other pallets that were exactly where SAP expected never reach the agent at all.
 
 ## The business problem
 
@@ -200,6 +237,8 @@ Or open a **SQL workspace** in the [Flink UI](https://confluent.cloud/go/flink),
     );
     ```
 
+    `epc` is the tag's identity, the thing that makes one unit different from the next. `portal_direction` is only filled in by a doorway portal, which can tell whether a tag is going in or out. A handheld just reports `NONE`.
+
 2. `sap_expected`: what SAP expects for each asset. It is an upsert table keyed by `epc`, the versioned side of the temporal join.
 
     ```sql
@@ -220,6 +259,8 @@ Or open a **SQL workspace** in the [Flink UI](https://confluent.cloud/go/flink),
       'value.format' = 'avro-registry'
     );
     ```
+
+    This plays the same role `race_standings` plays in the F1 lab: a slowly changing table that says what should be true. Because it has a primary key and a watermark, Flink can answer "what did SAP expect for this pallet at 10:42:13?" and not only "what does it expect now?".
 
 3. `sensor_readings`: facility sensors, one row per reading. Any metric works.
 
@@ -242,6 +283,8 @@ Or open a **SQL workspace** in the [Flink UI](https://confluent.cloud/go/flink),
     );
     ```
 
+    I kept this table deliberately plain. A cold store cares about temperature and humidity; another site might care about vibration on a conveyor or whether a door is open. Each of those is just another `metric_name`, so nothing downstream has to change when a facility adds a new kind of sensor.
+
 ## 2. Start the warehouse simulator
 
 In your terminal, in the `quickstart-streamhouse` folder:
@@ -254,7 +297,18 @@ uv run python -m scripts.rfid_gen
 >
 > **Leave it running for the rest of the lab.**
 
-It simulates 10 tagged pallets and 8 facility sensors across four zones, and prints each phase as it happens. Useful options:
+It simulates 10 tagged pallets and 8 facility sensors across four zones. It prints a line whenever the scenario moves to a new phase, and a running total of raw reads every 10 seconds, so you can see the volume building while you work. The output looks like this (your numbers will differ):
+
+```text
+Simulating 10 assets and 8 facility sensors. Ctrl-C to stop.
+[0:00] normal
+  raw reads sent: 301  |  distinct assets: 10
+  raw reads sent: 597  |  distinct assets: 10
+[2:30] STOCK: PAL-0003 in the wrong zone
+[3:10] MOVEMENT: PAL-0007 exits with no order (PAL-0009 exits with one)
+```
+
+Useful options:
 
 | Option | What it does |
 |---|---|
@@ -319,6 +373,12 @@ Or run each statement in its own cell of the SQL workspace, in this order.
     FROM windowed;
     ```
 
+    How to read it:
+
+    * `enriched` attaches SAP's view to every single read, using the version of SAP that was valid at the time of the read.
+    * `windowed` is where the duplicates disappear. Everything a pallet did in 10 seconds becomes one row. `LAST_VALUE(zone_id)` is the zone it was last seen in, and `moved_out` is 1 if any portal saw it leaving.
+    * The final `SELECT` makes the two decisions that need no machine learning. A pallet that left with no dispatch order is `MOVEMENT`. A pallet sitting in a zone SAP doesn't expect is `STOCK`. Everything else is `NONE`.
+
 2. Create `zone_conditions`. It averages each facility sensor over 10 seconds and lets `ML_DETECT_ANOMALIES` learn that sensor's normal range. Nothing in it is specific to temperature or humidity.
 
     ```sql
@@ -347,6 +407,13 @@ Or run each statement in its own cell of the SQL workspace, in this order.
       DATE_FORMAT(window_end, 'yyyy-MM-dd HH:mm:ss') AS seen_at
     FROM anomaly;
     ```
+
+    How to read it:
+
+    * Each sensor is averaged over 10 seconds, so a single noisy reading can't trigger anything.
+    * `ML_DETECT_ANOMALIES` is partitioned by zone and metric, so the cold room's temperature has its own idea of normal, separate from the storage area's humidity. Nobody types in a threshold.
+    * `minTrainingSize` of 12 means the detector wants 12 windows, which is 2 minutes, before it will call anything unusual.
+    * I added a small margin above the learned upper bound (`* 1.05 + 0.5`). Without it, ordinary noise right at the edge of the range would occasionally wake the agent for nothing.
 
 > [!NOTE]
 >
@@ -401,6 +468,10 @@ Or run each statement in its own cell of the SQL workspace, in this order.
     WHERE is_anomaly = true;
     ```
 
+    The two halves of the `UNION ALL` are the two pipelines from Section 3. The top half takes the pallets that `asset_state` marked as `STOCK` or `MOVEMENT`. The bottom half takes the sensors that `zone_conditions` flagged. Both write the same columns, and both write an `anomaly_details` text that reads like a short incident note. That text is all the agent needs.
+
+    This is also the cheapest place to look when something seems off. `SELECT * FROM asset_anomalies` shows you exactly what the agent is about to be asked, before any model call is made.
+
 ## 5. Create the agent and its actions
 
 1. Create `asset_agent`:
@@ -450,6 +521,10 @@ Or run each statement in its own cell of the SQL workspace, in this order.
     WITH ('max_iterations' = '10');
     ```
 
+    The prompt follows the shape the F1 lab uses, because it works: the output format first, then one worked example for each case, then the rules, then the exact values allowed. Asking for labeled lines in a fixed order is what makes the next statement able to split the answer into columns.
+
+    The rules are where the domain knowledge lives. The one I care most about is the read count: 10 or more reads in a zone is a real location, while a handful could be a stray read through a wall, so the agent holds the SAP posting and doesn't send someone to recount.
+
 2. Create `asset_actions`. It runs `asset_agent` on every row of `asset_anomalies` with `AI_RUN_AGENT` and splits each answer into columns.
 
     ```sql
@@ -469,6 +544,8 @@ Or run each statement in its own cell of the SQL workspace, in this order.
       MAP['debug', 'true']
     ));
     ```
+
+    Each `REGEXP_EXTRACT` pulls one labeled line out of the agent's answer. `raw_response` keeps the whole answer, which is the first thing to look at if a column ever comes back empty.
 
 > [!NOTE]
 >
@@ -595,13 +672,17 @@ SELECT detected_at, anomaly_type, anomaly_subject, recommended_action, action_su
 
 ## Design notes
 
+A few decisions I'd make again:
+
 * **Windows remove the duplicates.** A tag read 30 times in 10 seconds becomes one row with `raw_reads = 30`. The read count is kept because it tells a confirmed location from a stray read, and the agent uses it to choose between `RECOUNT` and `HOLD SAP POSTING`.
 * **The temporal join matters.** Each read is compared with what SAP expected at the moment of the read, not what it expects now. Without that, every SAP update would rewrite history.
 * **An authorised move is silent.** `PAL-0009` and `PAL-0007` pass the same gate in the same direction. Only the one without a dispatch order becomes an anomaly.
 * **One event shape for the agent.** `asset_anomalies` carries a type, a subject, a zone and a text description. Adding a fourth kind of anomaly means adding a branch there, not changing the agent.
 * **Joins stay in Flink, lookups go to Lightning.** Flink does the joins, windows and anomaly detection. Lightning Tables answer the point lookups: one asset, one zone, the latest actions.
 
-## Limitations and next steps
+## Limitations and what I'd do next
+
+This is an afternoon's work, and I'd rather say plainly what it doesn't do yet:
 
 * The data is simulated. The next step is real readers and SAP through connectors in place of the generator.
 * Direction comes from the portal's own IN or OUT signal. Inferring a path from the sequence of readers is not built.
