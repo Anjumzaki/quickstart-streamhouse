@@ -2,6 +2,8 @@
 
 *Your business, always current.*
 
+> **Hackathon entry (AI Day: Streamhouse Edition):** [RFID Asset Intelligence Agent](./docs/rfid-asset-intelligence/walkthrough.md). A Streaming Agent and Lightning Tables that tell you, in real time, whether every tagged asset is there, moving correctly and kept in the right conditions. Built on the Agentic Pit Decisions lab in this repository.
+
 A **Streamhouse** is a data architecture that continuously captures, processes, governs, and serves the current state of the business to applications, AI agents, and analytics, so they all work from the same fresh, trusted source of truth. It sits alongside your warehouse or lakehouse, not in place of it.
 
 - **Always current:** data updates as business events happen, not on a batch schedule.
