@@ -25,6 +25,10 @@ Build one on Confluent Cloud in either of these hands-on labs:
 <td><a href="./docs/agentic-pit-decisions/walkthrough.md"><strong>F1 Agentic Pit Decisions</strong></a></td>
 <td>Call every F1 pit stop with anomaly detection and a streaming agent.<br><br><img src="./docs/images/agentic-pit-decisions/architecture.png" alt="Agentic Pit Decisions architecture diagram"></td>
 </tr>
+<tr>
+<td><a href="./docs/rfid-asset-intelligence/walkthrough.md"><strong>RFID Asset Intelligence Agent</strong></a><br>(hackathon entry)</td>
+<td>Watch every RFID-tagged asset in a warehouse in real time. Flink collapses duplicate tag reads and joins them with SAP, a built-in ML function checks facility sensors, a streaming agent decides what to do about each anomaly, and Lightning Tables serve a live asset register. Built on the F1 Agentic Pit Decisions lab.</td>
+</tr>
 </table>
 
 ## Prerequisites
